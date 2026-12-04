@@ -66,12 +66,14 @@ class GeminiLLM:
     """Google Gemini via the Generative Language REST API."""
 
     # Tried in order when the primary model is overloaded (503) or rate-limited.
+    # Current models only (gemini-2.0-* shut down June 2026). Flash-Lite
+    # models come first: they answer in a few seconds, which is what a short
+    # grounded answer from 5 chunks needs.
     _FALLBACKS = (
-        "gemini-flash-latest",
-        "gemini-2.0-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
         "gemini-flash-lite-latest",
-        "gemini-2.0-flash-lite",
-        "gemini-3.5-flash",
+        "gemini-3.8-flash",
     )
 
     # Attempts per model before moving to the next fallback.
@@ -84,11 +86,15 @@ class GeminiLLM:
         max_tokens: int,
         timeout_seconds: float = 30.0,
         thinking_budget: int = 0,
+        attempt_timeout_seconds: float = 12.0,
     ):
         self._api_key = api_key
         self._model = model
         self._max_tokens = max_tokens
         self._timeout = timeout_seconds
+        # One slow request must not eat the whole budget: after this long
+        # without a reply, give up on that model and try the next one.
+        self._attempt_timeout = attempt_timeout_seconds
         # Flash models "think" before answering by default, which added ~10s per
         # answer. Short grounded answers from 5 chunks don't need it, so the
         # default budget is 0 (off). A negative value leaves the model default.
@@ -121,7 +127,7 @@ class GeminiLLM:
     # thinkingBudget. A model that rejects one form gets the next. The form
     # that worked is remembered per model, so later questions don't pay for a
     # rejected request first.
-    _THINKING_MODES = ("level", "budget", "none")
+    _THINKING_MODES = ("minimal", "low", "budget", "none")
     _thinking_mode_by_model: dict[str, str] = {}
 
     def _first_thinking_mode(self, model: str) -> str:
@@ -133,7 +139,7 @@ class GeminiLLM:
         if model.startswith("gemini-2"):
             return "budget"
         # gemini-3.x and the -latest aliases (which now point at 3.x).
-        return "level"
+        return "minimal"
 
     @staticmethod
     def _is_gemini3(model: str) -> bool:
@@ -145,8 +151,8 @@ class GeminiLLM:
         # answers loop or run long); keep 0 only for 2.x.
         if not self._is_gemini3(model):
             generation_config["temperature"] = 0
-        if thinking_mode == "level":
-            generation_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
+        if thinking_mode in ("minimal", "low"):
+            generation_config["thinkingConfig"] = {"thinkingLevel": thinking_mode}
         elif thinking_mode == "budget":
             generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
         return {
@@ -191,8 +197,19 @@ class GeminiLLM:
                                 "x-goog-api-key": key,
                             },
                             json=self._payload(system, user, model, thinking_mode),
-                            timeout=remaining,
+                            timeout=min(remaining, self._attempt_timeout),
                         )
+                    except httpx.TimeoutException:
+                        busy_seen = True
+                        last_err = (
+                            f"Google Gemini model {model!r} gave no answer within "
+                            f"{min(remaining, self._attempt_timeout):.0f}s"
+                        )
+                        logger.warning(
+                            "Gemini model too slow; trying next model",
+                            extra={"extra": {"model": model, "thinking": thinking_mode}},
+                        )
+                        break  # a slow model will be slow again; move on
                     except httpx.HTTPError as exc:
                         busy_seen = True
                         last_err = f"Google Gemini request failed: {exc}"
@@ -245,7 +262,13 @@ class GeminiLLM:
                         thinking_mode = self._THINKING_MODES[idx + 1]
                         logger.info(
                             "Gemini rejected thinking setting; trying next",
-                            extra={"extra": {"model": model, "next": thinking_mode}},
+                            extra={
+                                "extra": {
+                                    "model": model,
+                                    "next": thinking_mode,
+                                    "body": resp.text[:300],
+                                }
+                            },
                         )
                         attempt -= 1  # a settings mismatch is not a failed attempt
                         continue
@@ -407,10 +430,11 @@ def build_llm():
     if provider in {"google", "gemini"}:
         return GeminiLLM(
             api_key=settings.google_api_key or settings.gemini_api_key or settings.llm_api_key,
-            model=settings.llm_model or "gemini-flash-latest",
+            model=settings.llm_model or "gemini-3.5-flash-lite",
             max_tokens=settings.llm_max_tokens,
             timeout_seconds=settings.llm_timeout_seconds,
             thinking_budget=settings.llm_thinking_budget,
+            attempt_timeout_seconds=settings.llm_attempt_timeout_seconds,
         )
 
     if provider == "anthropic":

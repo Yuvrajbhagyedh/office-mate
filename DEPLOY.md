@@ -21,7 +21,7 @@ Do **not** upload `backend/.env`. Put secrets only in the host dashboard.
 |-----|--------|
 | `GOOGLE_API_KEY` | your real Google AI Studio key |
 | `LLM_PROVIDER` | `google` |
-| `LLM_MODEL` | `gemini-flash-latest` |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` |
 | `AUTH_SECRET` | any long random string (required — the default is public) |
 | `ENVIRONMENT` | `production` |
 | `QDRANT_LOCAL_PATH` | `./data/qdrant` |
