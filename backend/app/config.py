@@ -114,10 +114,12 @@ class Settings(BaseSettings):
     # ---- LLM ----
     # Providers: google (Gemini free), groq, xai (Grok), anthropic (Claude)
     llm_provider: str = Field(default="google")
-    llm_model: str = Field(default="gemini-flash-latest")
+    llm_model: str = Field(default="gemini-3.5-flash-lite")
     llm_max_tokens: int = Field(default=2048)
     # Total time budget for one answer, across all retries and fallback models.
     llm_timeout_seconds: float = Field(default=30.0)
+    # Gemini only: give up on one model after this long and try the next one.
+    llm_attempt_timeout_seconds: float = Field(default=12.0)
     # Gemini only: thinking token budget. 0 = off (fastest); negative = model default.
     llm_thinking_budget: int = Field(default=0)
     llm_base_url: str | None = Field(

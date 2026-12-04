@@ -327,7 +327,53 @@ def test_rejected_thinking_setting_falls_back_and_is_remembered(monkeypatch, fre
     _patch_gemini_http(monkeypatch, handler)
     llm = _gemini()
     assert llm.generate("s", "u") == "hi"
-    assert sent == [{"thinkingLevel": "minimal"}, {"thinkingBudget": 0}, None]
+    assert sent == [
+        {"thinkingLevel": "minimal"},
+        {"thinkingLevel": "low"},
+        {"thinkingBudget": 0},
+        None,
+    ]
     sent.clear()
     assert llm.generate("s", "u") == "hi"
     assert sent == [None]  # second question goes straight to what worked
+
+
+# ---- slow model: move on instead of waiting out the whole budget ----
+
+def test_slow_model_falls_back_to_next_model(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if "gemini-flash-latest" in request.url.path:
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return _ok("fast answer")
+
+    _patch_gemini_http(monkeypatch, handler)
+    llm = GeminiLLM(
+        api_key="k", model="gemini-flash-latest", max_tokens=10,
+        timeout_seconds=30, attempt_timeout_seconds=5,
+    )
+    assert llm.generate("s", "u") == "fast answer"
+    # One try on the slow model, then straight to the first fallback.
+    assert len(calls) == 2
+    assert "gemini-3.5-flash-lite" in calls[1]
+
+
+def test_each_try_is_capped_by_attempt_timeout(monkeypatch):
+    timeouts = []
+    real_post = httpx.Client.post
+
+    def spy_post(self, *a, **kw):
+        timeouts.append(kw.get("timeout"))
+        return real_post(self, *a, **kw)
+
+    monkeypatch.setattr(httpx.Client, "post", spy_post)
+    _patch_gemini_http(monkeypatch, lambda r: _ok())
+    GeminiLLM(api_key="k", model="gemini-flash-latest", max_tokens=10,
+              timeout_seconds=30, attempt_timeout_seconds=7).generate("s", "u")
+    assert timeouts[0] <= 7
+
+
+def test_no_shut_down_models_in_fallbacks():
+    assert not any(m.startswith("gemini-2.0") for m in GeminiLLM._FALLBACKS)
