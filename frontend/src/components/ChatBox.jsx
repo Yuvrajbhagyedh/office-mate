@@ -3,29 +3,19 @@ import { api } from "../api.js";
 import Citations from "./Citations.jsx";
 import ContextInspector from "./ContextInspector.jsx";
 
+// The backend already sends a short, plain message for each failure (busy,
+// daily limit reached, not set up). Show it as is so each cause reads
+// differently; only network errors and raw provider dumps are replaced.
 function friendlyError(raw) {
   const msg = String(raw || "");
   const lower = msg.toLowerCase();
-  if (
-    lower.includes("503") ||
-    lower.includes("high demand") ||
-    lower.includes("unavailable") ||
-    lower.includes("overloaded") ||
-    lower.includes("busy") ||
-    lower.includes("429") ||
-    lower.includes("rate") ||
-    lower.includes("try again")
-  ) {
-    return "The assistant is busy right now. Please try again in a moment.";
-  }
   if (lower.includes("failed to fetch") || lower.includes("network")) {
     return "Couldn’t reach the server. Please try again.";
   }
-  // Strip ugly JSON blobs from provider errors.
-  if (lower.includes("google gemini") || lower.includes("query failed")) {
+  if (!msg || msg.length > 160 || msg.includes("{")) {
     return "Something went wrong answering that. Please try again.";
   }
-  return msg.length > 160 ? "Something went wrong. Please try again." : msg;
+  return msg;
 }
 
 function renderInline(text, keyPrefix) {

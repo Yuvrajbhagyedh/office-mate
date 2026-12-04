@@ -26,7 +26,33 @@ _PLACEHOLDER_FRAGMENTS = ("REPLACE", "your-key-here", "YOUR_KEY", "xxx")
 
 
 class LLMNotConfigured(Exception):
-    pass
+    """Key missing, invalid or expired, or the model name is wrong. Needs a config fix."""
+
+
+class LLMQuotaExceeded(Exception):
+    """The provider's quota for this key is used up (e.g. Gemini free-tier daily limit)."""
+
+
+class LLMBusy(Exception):
+    """The provider is overloaded or timed out. Retrying later should work."""
+
+
+def _is_bad_key_response(status: int, text: str) -> bool:
+    """Gemini answers 400 (not 401) for an invalid or expired key."""
+    if status in (401, 403):
+        return True
+    lower = text.lower()
+    return status == 400 and (
+        "api_key_invalid" in lower or "api key not valid" in lower or "api key expired" in lower
+    )
+
+
+def _is_quota_exhausted(status: int, text: str) -> bool:
+    """A 429 for a daily limit (or a model with no free quota at all), not a
+    short per-minute burst. Gemini names the quota in the error body, e.g.
+    GenerateRequestsPerDayPerProjectPerModel-FreeTier, or says "limit: 0"."""
+    lower = text.lower().replace(" ", "")
+    return status == 429 and ("perday" in lower or "limit:0" in lower)
 
 
 def _is_placeholder(key: Optional[str]) -> bool:
@@ -109,8 +135,12 @@ class GeminiLLM:
         # with 120s timeouts and back-off sleeps could hold a request for minutes.
         deadline = time.monotonic() + self._timeout
         last_err = "Google Gemini unavailable"
+        quota_hit = False
+        busy_seen = False
+        not_found: list[str] = []
+        candidates = self._model_candidates()
         with httpx.Client() as client:
-            for model in self._model_candidates():
+            for model in candidates:
                 url = (
                     "https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{model}:generateContent"
@@ -121,9 +151,11 @@ class GeminiLLM:
                 for attempt in range(self._ATTEMPTS_PER_MODEL):
                     remaining = deadline - time.monotonic()
                     if remaining < 1.0:
-                        raise RuntimeError(
-                            f"{last_err} Google is busy — timed out after "
-                            f"{self._timeout:.0f}s; try again in a moment."
+                        logger.error("Gemini timed out", extra={"extra": {"last_error": last_err}})
+                        if quota_hit and not busy_seen:
+                            raise LLMQuotaExceeded(last_err)
+                        raise LLMBusy(
+                            f"{last_err} Timed out after {self._timeout:.0f}s."
                         )
                     try:
                         resp = client.post(
@@ -136,16 +168,36 @@ class GeminiLLM:
                             timeout=remaining,
                         )
                     except httpx.HTTPError as exc:
+                        busy_seen = True
                         last_err = f"Google Gemini request failed: {exc}"
                         continue
 
-                    if resp.status_code in (401, 403):
+                    if _is_bad_key_response(resp.status_code, resp.text):
+                        logger.error(
+                            "Gemini rejected the API key",
+                            extra={"extra": {"status": resp.status_code, "body": resp.text[:300]}},
+                        )
                         raise LLMNotConfigured(
                             "Google rejected the API key (invalid, restricted, or expired). "
                             "Create a free key at https://aistudio.google.com/apikey and set "
-                            "GOOGLE_API_KEY in backend/.env."
+                            "GOOGLE_API_KEY on the server."
                         )
-                    if resp.status_code in (429, 503):
+                    if _is_quota_exhausted(resp.status_code, resp.text):
+                        # Each model has its own free-tier quota, so try the next one.
+                        quota_hit = True
+                        last_err = f"Google Gemini error 429 (quota): {resp.text[:300]}"
+                        logger.warning(
+                            "Gemini quota used up for model",
+                            extra={"extra": {"model": model, "body": resp.text[:300]}},
+                        )
+                        break
+                    if resp.status_code == 404:
+                        not_found.append(model)
+                        last_err = f"Google Gemini model {model!r} not found: {resp.text[:300]}"
+                        logger.warning("Gemini model not found", extra={"extra": {"model": model}})
+                        break
+                    if resp.status_code in (429, 500, 503, 504):
+                        busy_seen = True
                         last_err = f"Google Gemini error {resp.status_code}: {resp.text[:300]}"
                         logger.warning(
                             "Gemini overloaded; retrying",
@@ -178,9 +230,18 @@ class GeminiLLM:
                         last_err = f"Unexpected Google Gemini response: {data}"
                         raise RuntimeError(last_err) from exc
 
-        raise RuntimeError(
-            f"{last_err} Google is busy — wait a minute and try again."
-        )
+        logger.error("Gemini failed on every model", extra={"extra": {"last_error": last_err}})
+        if len(not_found) == len(candidates):
+            raise LLMNotConfigured(
+                f"None of the Gemini models exist for this key ({', '.join(candidates)}). "
+                "Set LLM_MODEL to a current model name."
+            )
+        if busy_seen:
+            raise LLMBusy(last_err)
+        if quota_hit:
+            raise LLMQuotaExceeded(last_err)
+        # Every model gave a non-retryable error: a request/config problem, not load.
+        raise RuntimeError(last_err)
 
 
 class OpenAICompatibleLLM:
