@@ -15,6 +15,7 @@ import httpx
 
 from ..config import settings
 from ..logging_config import get_logger
+from .llm import LLMBusy, LLMNotConfigured, LLMQuotaExceeded, _is_bad_key_response, _is_quota_exhausted
 
 logger = get_logger(__name__)
 
@@ -127,7 +128,11 @@ class GoogleEmbedder:
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 json=payload,
             )
-            if resp.status_code in self._RETRY_STATUSES and attempt < 2:
+            if (
+                resp.status_code in self._RETRY_STATUSES
+                and attempt < 2
+                and not _is_quota_exhausted(resp.status_code, resp.text)
+            ):
                 logger.warning(
                     "Google embedding busy; retrying",
                     extra={"extra": {"status": resp.status_code, "attempt": attempt + 1}},
@@ -135,11 +140,20 @@ class GoogleEmbedder:
                 time.sleep(2.0 * (attempt + 1))
                 continue
             if resp.status_code >= 400:
-                raise RuntimeError(
-                    f"Google embedding error {resp.status_code}: {resp.text[:400]}"
-                )
+                detail = f"Google embedding error {resp.status_code}: {resp.text[:400]}"
+                logger.error("Google embedding failed", extra={"extra": {"detail": detail}})
+                if _is_bad_key_response(resp.status_code, resp.text):
+                    raise LLMNotConfigured(
+                        "Google rejected the API key used for embeddings (invalid, "
+                        "restricted, or expired). Set a valid GOOGLE_API_KEY on the server."
+                    )
+                if _is_quota_exhausted(resp.status_code, resp.text):
+                    raise LLMQuotaExceeded(detail)
+                if resp.status_code in self._RETRY_STATUSES:
+                    raise LLMBusy(detail)
+                raise RuntimeError(detail)
             return resp.json()
-        raise RuntimeError("Google embedding unavailable")  # unreachable
+        raise LLMBusy("Google embedding unavailable")  # unreachable
 
     @staticmethod
     def _values(embedding: dict) -> List[float]:

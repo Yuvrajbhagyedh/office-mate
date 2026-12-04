@@ -9,7 +9,7 @@ import pytest
 from app.core import llm as llm_module
 from app.core import pipeline
 from app.core.embeddings import GoogleEmbedder
-from app.core.llm import GeminiLLM
+from app.core.llm import GeminiLLM, LLMBusy, LLMNotConfigured, LLMQuotaExceeded
 from app.core.reranker import Reranker
 
 
@@ -116,7 +116,7 @@ def test_gemini_gives_up_after_bounded_attempts(monkeypatch):
     _patch_gemini_http(monkeypatch, handler)
     monkeypatch.setattr(llm_module.time, "sleep", lambda s: None)
 
-    with pytest.raises(RuntimeError, match="busy"):
+    with pytest.raises(LLMBusy):
         GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10, timeout_seconds=30).generate("s", "u")
     models = len(GeminiLLM(api_key="k", model="gemini-flash-latest", max_tokens=1)._model_candidates())
     assert len(calls) == models * GeminiLLM._ATTEMPTS_PER_MODEL
@@ -133,7 +133,7 @@ def test_gemini_respects_total_deadline(monkeypatch):
     monkeypatch.setattr(llm_module.time, "sleep", lambda s: None)
 
     start = time.monotonic()
-    with pytest.raises(RuntimeError, match="busy"):
+    with pytest.raises(LLMBusy):
         GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10, timeout_seconds=1.5).generate("s", "u")
     assert time.monotonic() - start < 2.5
 
@@ -191,7 +191,9 @@ def test_gemini_turns_thinking_off_by_default(monkeypatch):
 
     _patch_gemini_http(monkeypatch, handler)
     GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10).generate("s", "u")
-    assert seen[0]["thinkingConfig"] == {"thinkingBudget": 0}
+    # gemini-flash-latest is a Gemini 3.x alias: thinking can't be fully off,
+    # "minimal" is the fastest setting.
+    assert seen[0]["thinkingConfig"] == {"thinkingLevel": "minimal"}
 
 
 def test_gemini_retries_without_thinking_config_when_unsupported(monkeypatch):
@@ -221,3 +223,111 @@ def test_gemini_negative_budget_leaves_model_default(monkeypatch):
     _patch_gemini_http(monkeypatch, handler)
     GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10, thinking_budget=-1).generate("s", "u")
     assert "thinkingConfig" not in seen[0]
+
+
+# ---- Gemini error classification (each cause gets its own message) ----
+
+def _gemini(timeout=30):
+    return GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10, timeout_seconds=timeout)
+
+
+def test_gemini_invalid_key_is_config_error_not_busy(monkeypatch):
+    body = '{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}'
+    _patch_gemini_http(monkeypatch, lambda r: httpx.Response(400, text=body))
+    with pytest.raises(LLMNotConfigured):
+        _gemini().generate("s", "u")
+
+
+def test_gemini_daily_quota_is_quota_error_not_busy(monkeypatch):
+    body = '{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}'
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429, text=body)
+
+    _patch_gemini_http(monkeypatch, handler)
+    with pytest.raises(LLMQuotaExceeded):
+        _gemini().generate("s", "u")
+    # No retries on the same model: each model is tried once.
+    assert len(calls) == len(_gemini()._model_candidates())
+
+
+def test_gemini_daily_quota_falls_back_to_next_model(monkeypatch):
+    body = '{"error": {"code": 429, "details": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}}'
+    ok = {"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}
+
+    def handler(request):
+        if "gemini-flash-latest" in request.url.path:
+            return httpx.Response(429, text=body)
+        return httpx.Response(200, json=ok)
+
+    _patch_gemini_http(monkeypatch, handler)
+    assert _gemini().generate("s", "u") == "hello"
+
+
+def test_gemini_all_models_missing_is_config_error(monkeypatch):
+    _patch_gemini_http(monkeypatch, lambda r: httpx.Response(404, text="model not found"))
+    with pytest.raises(LLMNotConfigured):
+        _gemini().generate("s", "u")
+
+
+def test_embedding_invalid_key_is_config_error(monkeypatch):
+    body = '{"error": {"code": 400, "message": "API key expired. Please renew the API key.", "details": [{"reason": "API_KEY_INVALID"}]}}'
+    emb = GoogleEmbedder(api_key="k", model="gemini-embedding-001", dim=8)
+    emb._client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(400, text=body)))
+    with pytest.raises(LLMNotConfigured):
+        emb.embed_query("q")
+
+
+# ---- thinking settings (speed) ----
+
+@pytest.fixture(autouse=True)
+def fresh_thinking_cache(monkeypatch):
+    monkeypatch.setattr(GeminiLLM, "_thinking_mode_by_model", {})
+
+
+def _ok(text="hi"):
+    return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+
+def test_gemini3_asks_for_minimal_thinking_without_temperature(monkeypatch, fresh_thinking_cache):
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        return _ok()
+
+    _patch_gemini_http(monkeypatch, handler)
+    assert _gemini().generate("s", "u") == "hi"
+    cfg = sent[0]["generationConfig"]
+    assert cfg["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert "temperature" not in cfg
+
+
+def test_gemini2_uses_thinking_budget(monkeypatch, fresh_thinking_cache):
+    sent = []
+    _patch_gemini_http(monkeypatch, lambda r: (sent.append(json.loads(r.content)), _ok())[1])
+    GeminiLLM(api_key="k", model="gemini-2.0-flash", max_tokens=10).generate("s", "u")
+    cfg = sent[0]["generationConfig"]
+    assert cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert cfg["temperature"] == 0
+
+
+def test_rejected_thinking_setting_falls_back_and_is_remembered(monkeypatch, fresh_thinking_cache):
+    sent = []
+
+    def handler(request):
+        cfg = json.loads(request.content)["generationConfig"]
+        sent.append(cfg.get("thinkingConfig"))
+        if cfg.get("thinkingConfig"):
+            return httpx.Response(400, text="thinking config not supported")
+        return _ok()
+
+    _patch_gemini_http(monkeypatch, handler)
+    llm = _gemini()
+    assert llm.generate("s", "u") == "hi"
+    assert sent == [{"thinkingLevel": "minimal"}, {"thinkingBudget": 0}, None]
+    sent.clear()
+    assert llm.generate("s", "u") == "hi"
+    assert sent == [None]  # second question goes straight to what worked
