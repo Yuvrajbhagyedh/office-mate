@@ -191,7 +191,9 @@ def test_gemini_turns_thinking_off_by_default(monkeypatch):
 
     _patch_gemini_http(monkeypatch, handler)
     GeminiLLM(api_key="test-key", model="gemini-flash-latest", max_tokens=10).generate("s", "u")
-    assert seen[0]["thinkingConfig"] == {"thinkingBudget": 0}
+    # gemini-flash-latest is a Gemini 3.x alias: thinking can't be fully off,
+    # "minimal" is the fastest setting.
+    assert seen[0]["thinkingConfig"] == {"thinkingLevel": "minimal"}
 
 
 def test_gemini_retries_without_thinking_config_when_unsupported(monkeypatch):
@@ -276,3 +278,56 @@ def test_embedding_invalid_key_is_config_error(monkeypatch):
     emb._client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(400, text=body)))
     with pytest.raises(LLMNotConfigured):
         emb.embed_query("q")
+
+
+# ---- thinking settings (speed) ----
+
+@pytest.fixture(autouse=True)
+def fresh_thinking_cache(monkeypatch):
+    monkeypatch.setattr(GeminiLLM, "_thinking_mode_by_model", {})
+
+
+def _ok(text="hi"):
+    return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+
+def test_gemini3_asks_for_minimal_thinking_without_temperature(monkeypatch, fresh_thinking_cache):
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        return _ok()
+
+    _patch_gemini_http(monkeypatch, handler)
+    assert _gemini().generate("s", "u") == "hi"
+    cfg = sent[0]["generationConfig"]
+    assert cfg["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert "temperature" not in cfg
+
+
+def test_gemini2_uses_thinking_budget(monkeypatch, fresh_thinking_cache):
+    sent = []
+    _patch_gemini_http(monkeypatch, lambda r: (sent.append(json.loads(r.content)), _ok())[1])
+    GeminiLLM(api_key="k", model="gemini-2.0-flash", max_tokens=10).generate("s", "u")
+    cfg = sent[0]["generationConfig"]
+    assert cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert cfg["temperature"] == 0
+
+
+def test_rejected_thinking_setting_falls_back_and_is_remembered(monkeypatch, fresh_thinking_cache):
+    sent = []
+
+    def handler(request):
+        cfg = json.loads(request.content)["generationConfig"]
+        sent.append(cfg.get("thinkingConfig"))
+        if cfg.get("thinkingConfig"):
+            return httpx.Response(400, text="thinking config not supported")
+        return _ok()
+
+    _patch_gemini_http(monkeypatch, handler)
+    llm = _gemini()
+    assert llm.generate("s", "u") == "hi"
+    assert sent == [{"thinkingLevel": "minimal"}, {"thinkingBudget": 0}, None]
+    sent.clear()
+    assert llm.generate("s", "u") == "hi"
+    assert sent == [None]  # second question goes straight to what worked

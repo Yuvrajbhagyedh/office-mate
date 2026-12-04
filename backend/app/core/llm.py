@@ -116,12 +116,38 @@ class GeminiLLM:
                 ordered.append(name)
         return ordered
 
-    def _payload(self, system: str, user: str, with_thinking_config: bool) -> dict:
-        generation_config: dict = {
-            "temperature": 0,
-            "maxOutputTokens": self._max_tokens,
-        }
-        if with_thinking_config:
+    # Ways to ask for "little or no thinking", fastest first. Gemini 3.x models
+    # use thinkingLevel and can't switch thinking fully off; 2.x models use
+    # thinkingBudget. A model that rejects one form gets the next. The form
+    # that worked is remembered per model, so later questions don't pay for a
+    # rejected request first.
+    _THINKING_MODES = ("level", "budget", "none")
+    _thinking_mode_by_model: dict[str, str] = {}
+
+    def _first_thinking_mode(self, model: str) -> str:
+        if self._thinking_budget < 0:
+            return "none"  # leave the model's own default
+        known = self._thinking_mode_by_model.get(model)
+        if known:
+            return known
+        if model.startswith("gemini-2"):
+            return "budget"
+        # gemini-3.x and the -latest aliases (which now point at 3.x).
+        return "level"
+
+    @staticmethod
+    def _is_gemini3(model: str) -> bool:
+        return not model.startswith("gemini-2")
+
+    def _payload(self, system: str, user: str, model: str, thinking_mode: str) -> dict:
+        generation_config: dict = {"maxOutputTokens": self._max_tokens}
+        # Google advises against temperature changes on Gemini 3.x (it can make
+        # answers loop or run long); keep 0 only for 2.x.
+        if not self._is_gemini3(model):
+            generation_config["temperature"] = 0
+        if thinking_mode == "level":
+            generation_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
+        elif thinking_mode == "budget":
             generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
         return {
             "systemInstruction": {"parts": [{"text": system}]},
@@ -145,10 +171,10 @@ class GeminiLLM:
                     "https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{model}:generateContent"
                 )
-                # Models without thinking support reject thinkingConfig; such a
-                # model is retried once without it.
-                use_thinking_config = self._thinking_budget >= 0
-                for attempt in range(self._ATTEMPTS_PER_MODEL):
+                thinking_mode = self._first_thinking_mode(model)
+                attempt = 0
+                while attempt < self._ATTEMPTS_PER_MODEL:
+                    attempt += 1
                     remaining = deadline - time.monotonic()
                     if remaining < 1.0:
                         logger.error("Gemini timed out", extra={"extra": {"last_error": last_err}})
@@ -164,7 +190,7 @@ class GeminiLLM:
                                 "Content-Type": "application/json",
                                 "x-goog-api-key": key,
                             },
-                            json=self._payload(system, user, use_thinking_config),
+                            json=self._payload(system, user, model, thinking_mode),
                             timeout=remaining,
                         )
                     except httpx.HTTPError as exc:
@@ -201,18 +227,27 @@ class GeminiLLM:
                         last_err = f"Google Gemini error {resp.status_code}: {resp.text[:300]}"
                         logger.warning(
                             "Gemini overloaded; retrying",
-                            extra={"extra": {"model": model, "attempt": attempt + 1}},
+                            extra={"extra": {"model": model, "attempt": attempt}},
                         )
-                        pause = min(1.0 * (attempt + 1), deadline - time.monotonic() - 1.0)
-                        if pause > 0:
+                        pause = min(1.0 * attempt, deadline - time.monotonic() - 1.0)
+                        # No wait before moving on to the next model.
+                        if pause > 0 and attempt < self._ATTEMPTS_PER_MODEL:
                             time.sleep(pause)
                         continue
                     if (
                         resp.status_code == 400
-                        and use_thinking_config
+                        and thinking_mode != "none"
                         and "thinking" in resp.text.lower()
                     ):
-                        use_thinking_config = False
+                        # This model doesn't take that thinking setting; try the
+                        # next form without spending a retry on it.
+                        idx = self._THINKING_MODES.index(thinking_mode)
+                        thinking_mode = self._THINKING_MODES[idx + 1]
+                        logger.info(
+                            "Gemini rejected thinking setting; trying next",
+                            extra={"extra": {"model": model, "next": thinking_mode}},
+                        )
+                        attempt -= 1  # a settings mismatch is not a failed attempt
                         continue
                     if resp.status_code >= 400:
                         last_err = f"Google Gemini error {resp.status_code}: {resp.text[:500]}"
@@ -225,6 +260,7 @@ class GeminiLLM:
                         if not text:
                             raise KeyError("empty text")
                         self._model = model
+                        self._thinking_mode_by_model[model] = thinking_mode
                         return text
                     except (KeyError, IndexError, TypeError) as exc:
                         last_err = f"Unexpected Google Gemini response: {data}"
